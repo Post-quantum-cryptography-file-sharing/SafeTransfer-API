@@ -63,9 +63,7 @@ public class FileService : IFileService
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
 
         var createdAccounts = new List<TemporaryAccount>();
-        var recipients = request.CreateLink
-            ? ServiceResult<List<string>>.Ok([])
-            : await ResolveRecipientsAsync(ownerId, request.RecipientIds, request.RecipientEmails, createdAccounts);
+        var recipients = await ResolveRecipientsAsync(ownerId, request.RecipientIds, request.RecipientEmails, createdAccounts);
         if (recipients.Status != ServiceStatus.Ok)
             return ServiceResult<BatchResponse>.Invalid(recipients.Error!);
 
