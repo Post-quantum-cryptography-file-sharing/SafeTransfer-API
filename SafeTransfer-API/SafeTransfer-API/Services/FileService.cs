@@ -1,5 +1,7 @@
 using System.ComponentModel.DataAnnotations;
+using System.Buffers.Text;
 using System.Security.Cryptography;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using SafeTransfer_API.Crypto;
 using SafeTransfer_API.Data;
@@ -14,6 +16,8 @@ public class FileService : IFileService
     private const int MaxFilesPerUpload = 20;
     private const int MaxRecipients = 30;
     private const int MaxExpiryDays = 30;
+    private const int MaxLinksPerBatch = 5;
+    private const int LinkSecretBytes = 32;
 
     private readonly AppDbContext _db;
     private readonly ILocalFileStorage _storage;
@@ -22,6 +26,7 @@ public class FileService : IFileService
     private readonly IConfiguration _config;
     private readonly ILogger<FileService> _logger;
     private readonly PrivateKeyCache _keys;
+    private readonly IPasswordHasher<ShareLink> _linkPasswords;
 
     public FileService(
         AppDbContext db,
@@ -30,9 +35,11 @@ public class FileService : IFileService
         IEmailService email,
         IConfiguration config,
         ILogger<FileService> logger,
-        PrivateKeyCache keys)
+        PrivateKeyCache keys,
+        IPasswordHasher<ShareLink> linkPasswords)
     {
         _keys = keys;
+        _linkPasswords = linkPasswords;
         _db = db;
         _storage = storage;
         _authService = authService;
@@ -56,7 +63,9 @@ public class FileService : IFileService
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
 
         var createdAccounts = new List<TemporaryAccount>();
-        var recipients = await ResolveRecipientsAsync(ownerId, request.RecipientIds, request.RecipientEmails, createdAccounts);
+        var recipients = request.CreateLink
+            ? ServiceResult<List<string>>.Ok([])
+            : await ResolveRecipientsAsync(ownerId, request.RecipientIds, request.RecipientEmails, createdAccounts);
         if (recipients.Status != ServiceStatus.Ok)
             return ServiceResult<BatchResponse>.Invalid(recipients.Error!);
 
@@ -72,6 +81,19 @@ public class FileService : IFileService
             CreatedAt = now,
             ExpiresAt = expiresAt
         };
+
+        var readers = publicKeys
+            .Select(p => (PublicKey: p.Value, AssignReader: (Action<FileCopy>)(c => c.UserId = p.Key)))
+            .ToList();
+
+        ShareLink? link = null;
+        string? secret = null;
+        if (request.CreateLink)
+        {
+            (link, secret, var linkKey) = await NewShareLinkAsync(now, expiresAt, request.LinkPassword, publicKeys[ownerId]);
+            batch.ShareLinks.Add(link);
+            readers.Add((linkKey, c => c.ShareLink = link));
+        }
 
         var savedKeys = new List<string>();
         try
@@ -94,7 +116,7 @@ public class FileService : IFileService
                     ExpiresAt = expiresAt
                 };
 
-                foreach (var (userId, publicKey) in publicKeys)
+                foreach (var (publicKey, assignReader) in readers)
                 {
                     var key = await _storage.SaveAsync(async (output, token) =>
                     {
@@ -103,12 +125,13 @@ public class FileService : IFileService
                     }, ct);
                     savedKeys.Add(key);
 
-                    stored.Copies.Add(new FileCopy
+                    var copy = new FileCopy
                     {
-                        UserId = userId,
                         StorageKey = key,
                         EncryptedSizeBytes = FileHelper.EncryptedSize(file.Length, optimized)
-                    });
+                    };
+                    assignReader(copy);
+                    stored.Copies.Add(copy);
                 }
 
                 batch.Files.Add(stored);
@@ -129,7 +152,10 @@ public class FileService : IFileService
         }
 
         await SendTemporaryAccountEmailsAsync(ownerId, createdAccounts);
-        return await GetBatchAsync(batch.Id, ownerId);
+        var response = await GetBatchAsync(batch.Id, ownerId);
+        if (link is null || response.Value is null)
+            return response;
+        return ServiceResult<BatchResponse>.Ok(response.Value with { Link = ToCreatedLink(link, secret!) });
     }
 
     public async Task<List<BatchResponse>> GetMyBatchesAsync(string userId)
@@ -267,9 +293,11 @@ public class FileService : IFileService
         if (copy is null)
             return ServiceResult<FileDownload>.NotFound();
 
-        var content = await OpenDecryptedAsync(file, copy, userId, ct);
-        if (content is null)
+        var key = await LoadUserKeyAsync(userId, ct);
+        if (key is null)
             return ServiceResult<FileDownload>.KeyLocked();
+
+        var content = await OpenDecryptedAsync(file, copy, key, ct);
 
         if (target is { DownloadedAt: null })
         {
@@ -280,7 +308,207 @@ public class FileService : IFileService
         return ServiceResult<FileDownload>.Ok(new FileDownload(content, file.ContentType, file.OriginalFileName));
     }
 
-    private async Task<Stream?> OpenDecryptedAsync(StoredFile file, FileCopy copy, string userId, CancellationToken ct)
+    public async Task<ServiceResult<CreatedLinkResponse>> CreateLinkAsync(Guid batchId, string userId, CreateLinkRequest request)
+    {
+        var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
+        if (batch is null) return new ServiceResult<CreatedLinkResponse>(status);
+
+        var now = DateTime.UtcNow;
+        var expiresAt = request.ExpiresAt?.ToUniversalTime() ?? batch.ExpiresAt;
+        if (expiresAt <= now)
+            return ServiceResult<CreatedLinkResponse>.Invalid("The expiry date can't be in the past.");
+        if (expiresAt > batch.ExpiresAt)
+            return ServiceResult<CreatedLinkResponse>.Invalid("A link can't last longer than its files.");
+        if (await _db.ShareLinks.CountAsync(l => l.BatchId == batchId) >= MaxLinksPerBatch)
+            return ServiceResult<CreatedLinkResponse>.Invalid($"Too many links (max {MaxLinksPerBatch}).");
+
+        var ownerKey = await LoadUserKeyAsync(userId, CancellationToken.None);
+        if (ownerKey is null)
+            return ServiceResult<CreatedLinkResponse>.KeyLocked();
+
+        var (link, secret, publicKey) = await NewShareLinkAsync(now, expiresAt, request.Password, ownerKey);
+        link.BatchId = batch.Id;
+        _db.ShareLinks.Add(link);
+
+        var saved = await EncryptCopiesAsync(batch.Id, userId, ownerKey,
+            [(publicKey, (Action<FileCopy>)(c => c.ShareLink = link))]);
+        try
+        {
+            await _db.SaveChangesAsync();
+        }
+        catch
+        {
+            await DeleteStoredAsync(saved);
+            throw;
+        }
+
+        return ServiceResult<CreatedLinkResponse>.Ok(ToCreatedLink(link, secret));
+    }
+
+    private async Task<(ShareLink Link, string Secret, Key PublicKey)> NewShareLinkAsync(DateTime now, DateTime expiresAt,
+        string? password, Key ownerKey)
+    {
+        var (publicKey, privateKey) = FileHelper.KeyToBytes(new Key());
+        var secret = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(LinkSecretBytes));
+
+        var link = new ShareLink
+        {
+            CreatedAt = now,
+            ExpiresAt = expiresAt,
+            RingLwePublicKey = publicKey
+        };
+        PrivateKeyLock.Lock(link, privateKey, secret);
+        CryptographicOperations.ZeroMemory(privateKey);
+        if (!string.IsNullOrEmpty(password))
+            link.PasswordHash = _linkPasswords.HashPassword(link, password);
+
+        var secretBytes = System.Text.Encoding.ASCII.GetBytes(secret);
+        using var encryptedSecret = new MemoryStream();
+        await FileHelper.EncryptAsync(ownerKey, new MemoryStream(secretBytes), secretBytes.Length, encryptedSecret, true,
+            CancellationToken.None);
+        link.EncryptedSecret = encryptedSecret.ToArray();
+
+        return (link, secret, FileHelper.ReadPublicKey(publicKey));
+    }
+
+    private static async Task<string?> DecryptSecretAsync(byte[]? encryptedSecret, Key ownerKey)
+    {
+        if (encryptedSecret is null)
+            return null;
+
+        using var secret = new MemoryStream();
+        await FileHelper.DecryptAsync(ownerKey, new MemoryStream(encryptedSecret), secret, true, CancellationToken.None);
+        return System.Text.Encoding.ASCII.GetString(secret.ToArray());
+    }
+
+    private static CreatedLinkResponse ToCreatedLink(ShareLink link, string secret)
+        => new(link.Id, secret, link.ExpiresAt, link.PasswordHash is not null);
+
+    public async Task<ServiceResult<List<LinkResponse>>> GetLinksAsync(Guid batchId, string userId)
+    {
+        var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
+        if (batch is null) return new ServiceResult<List<LinkResponse>>(status);
+
+        var ownerKey = await LoadUserKeyAsync(userId, CancellationToken.None);
+        if (ownerKey is null)
+            return ServiceResult<List<LinkResponse>>.KeyLocked();
+
+        var links = await _db.ShareLinks
+            .AsNoTracking()
+            .Where(l => l.BatchId == batchId)
+            .OrderBy(l => l.CreatedAt)
+            .ToListAsync();
+
+        var response = new List<LinkResponse>();
+        foreach (var l in links)
+            response.Add(new LinkResponse(l.Id, await DecryptSecretAsync(l.EncryptedSecret, ownerKey), l.CreatedAt,
+                l.ExpiresAt, l.PasswordHash is not null));
+
+        return ServiceResult<List<LinkResponse>>.Ok(response);
+    }
+
+    public async Task<ServiceResult<List<LinkResponse>>> RevokeLinkAsync(Guid batchId, Guid linkId, string userId)
+    {
+        var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
+        if (batch is null) return new ServiceResult<List<LinkResponse>>(status);
+
+        var link = await _db.ShareLinks
+            .Include(l => l.Copies)
+            .FirstOrDefaultAsync(l => l.Id == linkId && l.BatchId == batchId);
+        if (link is null) return ServiceResult<List<LinkResponse>>.NotFound();
+
+        var removedKeys = link.Copies.Select(c => c.StorageKey).ToList();
+        _db.FileCopies.RemoveRange(link.Copies);
+        _db.ShareLinks.Remove(link);
+        await _db.SaveChangesAsync();
+        await DeleteStoredAsync(removedKeys);
+
+        return await GetLinksAsync(batchId, userId);
+    }
+
+    public async Task<ServiceResult<LinkInfoResponse>> GetLinkInfoAsync(Guid linkId)
+    {
+        var link = await _db.ShareLinks
+            .AsNoTracking()
+            .Include(l => l.Batch)
+            .FirstOrDefaultAsync(l => l.Id == linkId);
+
+        if (link is null || !IsActive(link))
+            return ServiceResult<LinkInfoResponse>.NotFound();
+
+        return ServiceResult<LinkInfoResponse>.Ok(new LinkInfoResponse(link.PasswordHash is not null));
+    }
+
+    public async Task<ServiceResult<LinkBatchResponse>> OpenLinkAsync(Guid linkId, OpenLinkRequest request, CancellationToken ct)
+    {
+        var (link, _, status) = await UnlockLinkAsync(linkId, request, ct);
+        if (link is null) return new ServiceResult<LinkBatchResponse>(status, default, StatusError(status));
+
+        var batch = await _db.UploadBatches
+            .AsNoTracking()
+            .Where(b => b.Id == link.BatchId)
+            .Select(b => new LinkBatchResponse(b.Title, b.Owner.DisplayName,
+                b.ExpiresAt < link.ExpiresAt ? b.ExpiresAt : link.ExpiresAt,
+                b.Files.Select(f => new FileResponse(f.Id, f.OriginalFileName, f.ContentType, f.SizeBytes)).ToList()))
+            .FirstAsync(ct);
+
+        return ServiceResult<LinkBatchResponse>.Ok(batch);
+    }
+
+    public async Task<ServiceResult<FileDownload>> DownloadLinkFileAsync(Guid linkId, Guid fileId, OpenLinkRequest request,
+        CancellationToken ct)
+    {
+        var (link, key, status) = await UnlockLinkAsync(linkId, request, ct);
+        if (link is null) return new ServiceResult<FileDownload>(status, default, StatusError(status));
+
+        var copy = await _db.FileCopies
+            .Include(c => c.StoredFile)
+            .FirstOrDefaultAsync(c => c.ShareLinkId == linkId && c.StoredFileId == fileId, ct);
+        if (copy is null || copy.StoredFile.ExpiresAt <= DateTime.UtcNow)
+            return ServiceResult<FileDownload>.NotFound();
+
+        var content = await OpenDecryptedAsync(copy.StoredFile, copy, key!, ct);
+        return ServiceResult<FileDownload>.Ok(new FileDownload(content, copy.StoredFile.ContentType, copy.StoredFile.OriginalFileName));
+    }
+
+    private async Task<(ShareLink? Link, Key? Key, ServiceStatus Status)> UnlockLinkAsync(Guid linkId,
+        OpenLinkRequest request, CancellationToken ct)
+    {
+        var link = await _db.ShareLinks
+            .AsNoTracking()
+            .Include(l => l.Batch)
+            .FirstOrDefaultAsync(l => l.Id == linkId, ct);
+        if (link is null || !IsActive(link) || string.IsNullOrEmpty(request.Secret))
+            return (null, null, ServiceStatus.NotFound);
+
+        byte[] privateKey;
+        try
+        {
+            privateKey = PrivateKeyLock.Unlock(link, request.Secret);
+        }
+        catch (CryptographicException)
+        {
+            return (null, null, ServiceStatus.NotFound);
+        }
+
+        if (link.PasswordHash is not null &&
+            (string.IsNullOrEmpty(request.Password) ||
+             _linkPasswords.VerifyHashedPassword(link, link.PasswordHash, request.Password) == PasswordVerificationResult.Failed))
+            return (null, null, ServiceStatus.WrongPassword);
+
+        return (link, FileHelper.ReadPrivateKey(link.RingLwePublicKey!, privateKey), ServiceStatus.Ok);
+    }
+
+    private static bool IsActive(ShareLink link)
+    {
+        var now = DateTime.UtcNow;
+        return link.ExpiresAt > now && link.Batch.ExpiresAt > now;
+    }
+
+    private static string? StatusError(ServiceStatus status)
+        => status == ServiceStatus.WrongPassword ? "Wrong password." : null;
+
+    private async Task<Key?> LoadUserKeyAsync(string userId, CancellationToken ct)
     {
         if (!_keys.TryGet(userId, out var privateKey))
             return null;
@@ -289,8 +517,11 @@ public class FileService : IFileService
             .Where(u => u.Id == userId)
             .Select(u => u.RingLwePublicKey)
             .FirstAsync(ct);
-        var key = FileHelper.ReadPrivateKey(publicKey!, privateKey);
+        return FileHelper.ReadPrivateKey(publicKey!, privateKey);
+    }
 
+    private async Task<Stream> OpenDecryptedAsync(StoredFile file, FileCopy copy, Key key, CancellationToken ct)
+    {
         var temp = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), FileMode.CreateNew,
             FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose | FileOptions.Asynchronous);
         try
@@ -317,12 +548,23 @@ public class FileService : IFileService
     {
         if (userIds.Count == 0)
             return ServiceResult<bool>.Ok(true);
-        if (!_keys.TryGet(ownerId, out _))
+
+        var ownerKey = await LoadUserKeyAsync(ownerId, CancellationToken.None);
+        if (ownerKey is null)
             return ServiceResult<bool>.KeyLocked();
 
         var publicKeys = await LoadPublicKeysAsync(userIds);
         if (publicKeys is null)
             return ServiceResult<bool>.Invalid("A recipient has no encryption key yet. They need to log in once first.");
+
+        await EncryptCopiesAsync(batchId, ownerId, ownerKey,
+            publicKeys.Select(p => (p.Value, (Action<FileCopy>)(c => c.UserId = p.Key))).ToList());
+        return ServiceResult<bool>.Ok(true);
+    }
+
+    private async Task<List<string>> EncryptCopiesAsync(Guid batchId, string ownerId, Key ownerKey,
+        List<(Key PublicKey, Action<FileCopy> AssignReader)> readers)
+    {
         var files = await _db.StoredFiles
             .Include(f => f.Copies.Where(c => c.UserId == ownerId))
             .Where(f => f.BatchId == batchId)
@@ -333,8 +575,8 @@ public class FileService : IFileService
         {
             foreach (var file in files)
             {
-                await using var plain = (await OpenDecryptedAsync(file, file.Copies.Single(c => c.UserId == ownerId), ownerId, CancellationToken.None))!;
-                foreach (var (userId, publicKey) in publicKeys)
+                await using var plain = await OpenDecryptedAsync(file, file.Copies.Single(c => c.UserId == ownerId), ownerKey, CancellationToken.None);
+                foreach (var (publicKey, assignReader) in readers)
                 {
                     plain.Position = 0;
                     var key = await _storage.SaveAsync((output, token) =>
@@ -342,13 +584,14 @@ public class FileService : IFileService
                         CancellationToken.None);
                     saved.Add(key);
 
-                    _db.FileCopies.Add(new FileCopy
+                    var copy = new FileCopy
                     {
                         StoredFileId = file.Id,
-                        UserId = userId,
                         StorageKey = key,
                         EncryptedSizeBytes = FileHelper.EncryptedSize(file.SizeBytes, file.Optimized)
-                    });
+                    };
+                    assignReader(copy);
+                    _db.FileCopies.Add(copy);
                 }
             }
         }
@@ -358,7 +601,7 @@ public class FileService : IFileService
             throw;
         }
 
-        return ServiceResult<bool>.Ok(true);
+        return saved;
     }
 
     private async Task<List<string>> RemoveCopiesAsync(Guid batchId, List<string> userIds)

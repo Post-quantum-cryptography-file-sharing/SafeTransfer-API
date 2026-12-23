@@ -9,7 +9,7 @@ public static class PrivateKeyLock
     public const int PrivateKeySize = Key.n * sizeof(ushort);
     private const int Iterations = 600_000;
 
-    public static void Lock(AppUser user, byte[] privateKey, string password)
+    public static void Lock(IKeyHolder holder, byte[] privateKey, string password)
     {
         var salt = RandomNumberGenerator.GetBytes(SaltSize);
         var nonce = RandomNumberGenerator.GetBytes(NonceSize);
@@ -27,20 +27,20 @@ public static class PrivateKeyLock
             CryptographicOperations.ZeroMemory(kek);
         }
 
-        user.KdfSalt = salt;
-        user.KeyNonce = nonce;
-        user.KeyTag = tag;
-        user.EncryptedPrivateKey = locked;
+        holder.KdfSalt = salt;
+        holder.KeyNonce = nonce;
+        holder.KeyTag = tag;
+        holder.EncryptedPrivateKey = locked;
     }
 
-    public static byte[] Unlock(AppUser user, string password)
+    public static byte[] Unlock(IKeyHolder holder, string password)
     {
-        var kek = Rfc2898DeriveBytes.Pbkdf2(password, user.KdfSalt!, Iterations, HashAlgorithmName.SHA256, KeySize);
-        var privateKey = new byte[user.EncryptedPrivateKey!.Length];
+        var kek = Rfc2898DeriveBytes.Pbkdf2(password, holder.KdfSalt!, Iterations, HashAlgorithmName.SHA256, KeySize);
+        var privateKey = new byte[holder.EncryptedPrivateKey!.Length];
         try
         {
             using var aes = new AesGcm(kek, TagSize);
-            aes.Decrypt(user.KeyNonce!, user.EncryptedPrivateKey, user.KeyTag!, privateKey);
+            aes.Decrypt(holder.KeyNonce!, holder.EncryptedPrivateKey, holder.KeyTag!, privateKey);
         }
         finally
         {
@@ -50,5 +50,5 @@ public static class PrivateKeyLock
         return privateKey;
     }
 
-    public static bool IsLocked(AppUser user) => user.KdfSalt is not null;
+    public static bool IsLocked(IKeyHolder holder) => holder.KdfSalt is not null;
 }

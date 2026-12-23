@@ -29,4 +29,16 @@ public class BatchController : AppControllerBase
     [HttpDelete("{id:guid}/recipients/{recipientId:guid}")]
     public async Task<ActionResult<BatchResponse>> DeleteRecipient(Guid id, Guid recipientId)
         => ToActionResult(await _fileService.RemoveRecipientsAsync(id, recipientId, CurrentUserId));
+
+    [HttpPost("{id:guid}/links")]
+    public async Task<ActionResult<CreatedLinkResponse>> CreateLink(Guid id, CreateLinkRequest request)
+        => ToActionResult(await _fileService.CreateLinkAsync(id, CurrentUserId, request));
+
+    [HttpGet("{id:guid}/links")]
+    public async Task<ActionResult<List<LinkResponse>>> Links(Guid id)
+        => ToActionResult(await _fileService.GetLinksAsync(id, CurrentUserId));
+
+    [HttpDelete("{id:guid}/links/{linkId:guid}")]
+    public async Task<ActionResult<List<LinkResponse>>> RevokeLink(Guid id, Guid linkId)
+        => ToActionResult(await _fileService.RevokeLinkAsync(id, linkId, CurrentUserId));
 }
