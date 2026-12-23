@@ -60,7 +60,7 @@ public class ExpiredFileCleanupService : BackgroundService
             var expired = await db.StoredFiles
                 .Where(f => f.ExpiresAt <= now && !skipped.Contains(f.Id))
                 .OrderBy(f => f.ExpiresAt)
-                .Select(f => new { f.Id, f.StorageKey })
+                .Select(f => new { f.Id, StorageKeys = f.Copies.Select(c => c.StorageKey).ToList() })
                 .Take(ChunkSize)
                 .ToListAsync(ct);
 
@@ -72,7 +72,8 @@ public class ExpiredFileCleanupService : BackgroundService
             {
                 try
                 {
-                    await storage.DeleteAsync(f.StorageKey, ct);
+                    foreach (var key in f.StorageKeys)
+                        await storage.DeleteAsync(key, ct);
                     removed.Add(f.Id);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)

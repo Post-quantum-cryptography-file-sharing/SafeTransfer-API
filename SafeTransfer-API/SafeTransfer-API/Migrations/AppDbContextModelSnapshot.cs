@@ -204,6 +204,14 @@ namespace SafeTransfer_API.Migrations
                     b.Property<bool>("PhoneNumberConfirmed")
                         .HasColumnType("bit");
 
+                    b.Property<byte[]>("RingLwePrivateKey")
+                        .HasMaxLength(2048)
+                        .HasColumnType("varbinary(2048)");
+
+                    b.Property<byte[]>("RingLwePublicKey")
+                        .HasMaxLength(4096)
+                        .HasColumnType("varbinary(4096)");
+
                     b.Property<string>("SecurityStamp")
                         .HasColumnType("nvarchar(max)");
 
@@ -225,6 +233,28 @@ namespace SafeTransfer_API.Migrations
                         .HasFilter("[NormalizedUserName] IS NOT NULL");
 
                     b.ToTable("AspNetUsers", (string)null);
+                });
+
+            modelBuilder.Entity("SafeTransfer_API.Models.FileCopy", b =>
+                {
+                    b.Property<Guid>("StoredFileId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("UserId")
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<long>("EncryptedSizeBytes")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("StorageKey")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.HasKey("StoredFileId", "UserId");
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("FileCopies");
                 });
 
             modelBuilder.Entity("SafeTransfer_API.Models.RecipientUser", b =>
@@ -272,6 +302,9 @@ namespace SafeTransfer_API.Migrations
                     b.Property<DateTime>("ExpiresAt")
                         .HasColumnType("datetime2");
 
+                    b.Property<bool>("Optimized")
+                        .HasColumnType("bit");
+
                     b.Property<string>("OriginalFileName")
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
@@ -280,12 +313,13 @@ namespace SafeTransfer_API.Migrations
                         .IsRequired()
                         .HasColumnType("nvarchar(450)");
 
+                    b.Property<byte[]>("Sha256Hash")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("varbinary(32)");
+
                     b.Property<long>("SizeBytes")
                         .HasColumnType("bigint");
-
-                    b.Property<string>("StorageKey")
-                        .IsRequired()
-                        .HasColumnType("nvarchar(max)");
 
                     b.Property<DateTime>("UploadedAt")
                         .HasColumnType("datetime2");
@@ -379,6 +413,25 @@ namespace SafeTransfer_API.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("SafeTransfer_API.Models.FileCopy", b =>
+                {
+                    b.HasOne("SafeTransfer_API.Models.StoredFile", "StoredFile")
+                        .WithMany("Copies")
+                        .HasForeignKey("StoredFileId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("SafeTransfer_API.Models.AppUser", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+
+                    b.Navigation("StoredFile");
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("SafeTransfer_API.Models.RecipientUser", b =>
                 {
                     b.HasOne("SafeTransfer_API.Models.UploadBatch", "Batch")
@@ -426,6 +479,11 @@ namespace SafeTransfer_API.Migrations
                         .IsRequired();
 
                     b.Navigation("Owner");
+                });
+
+            modelBuilder.Entity("SafeTransfer_API.Models.StoredFile", b =>
+                {
+                    b.Navigation("Copies");
                 });
 
             modelBuilder.Entity("SafeTransfer_API.Models.UploadBatch", b =>

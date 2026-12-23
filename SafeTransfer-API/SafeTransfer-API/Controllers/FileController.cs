@@ -7,7 +7,7 @@ namespace SafeTransfer_API.Controllers;
 [Route("api/[controller]")]
 public class FileController : AppControllerBase
 {
-    private const long MaxUploadBytes = 500L * 1024 * 1024; // 500 mb
+    private const long MaxUploadBytes = 25L * 1024 * 1024; // 25 mb
     private readonly IFileService _fileService;
 
     public FileController(IFileService fileService)

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Identity;
+using SafeTransfer_API.Crypto;
 using SafeTransfer_API.Data;
 using SafeTransfer_API.Dtos;
 using SafeTransfer_API.DTOs;
@@ -16,9 +17,11 @@ public class AuthService : IAuthService
     private readonly ILogger<AuthService> _logger;
     private readonly IWebHostEnvironment _env;
     private readonly AppDbContext _db;
+    private readonly ILocalFileStorage _storage;
 
-    public AuthService(UserManager<AppUser> userManager, SignInManager<AppUser> signInManager,  ILogger<AuthService> logger,  IWebHostEnvironment env, AppDbContext db)
+    public AuthService(UserManager<AppUser> userManager, SignInManager<AppUser> signInManager,  ILogger<AuthService> logger,  IWebHostEnvironment env, AppDbContext db, ILocalFileStorage storage)
     {
+        _storage = storage;
         _userManager = userManager;
         _signInManager = signInManager;
         _logger = logger;
@@ -28,10 +31,19 @@ public class AuthService : IAuthService
 
     public async Task DeleteAccountAsync(AppUser user)
     {
+        var storageKeys = await _db.FileCopies
+            .Where(c => c.UserId == user.Id || c.StoredFile.OwnerId == user.Id)
+            .Select(c => c.StorageKey)
+            .ToListAsync();
+        await _db.FileCopies.Where(c => c.UserId == user.Id).ExecuteDeleteAsync();
         await _db.RecipientUsers.Where(r => r.UserId == user.Id).ExecuteDeleteAsync();
         await _db.StoredFiles.Where(f => f.OwnerId == user.Id).ExecuteDeleteAsync();
         await _db.UploadBatches.Where(b => b.OwnerId == user.Id).ExecuteDeleteAsync();
         
+
+        foreach (var key in storageKeys)
+            await _storage.DeleteAsync(key, CancellationToken.None);
+
         await LogoutAsync();
         await _userManager.DeleteAsync(user);
     }
@@ -45,6 +57,7 @@ public class AuthService : IAuthService
             DisplayName = email.Split('@')[0],
             CreatedAt = DateTime.UtcNow
         };
+        (user.RingLwePublicKey, user.RingLwePrivateKey) = FileHelper.KeyToBytes(new Key());
 
         var password = GenerateTemporaryPassword();
         var result = await _userManager.CreateAsync(user, password);
@@ -72,6 +85,7 @@ public class AuthService : IAuthService
             UserName = request.Email,
             DisplayName = request.DisplayName,
         };
+        (user.RingLwePublicKey, user.RingLwePrivateKey) = FileHelper.KeyToBytes(new Key());
         
         var result = await _userManager.CreateAsync(user, request.Password);
         

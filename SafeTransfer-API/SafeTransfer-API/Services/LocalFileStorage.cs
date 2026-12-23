@@ -14,12 +14,23 @@ public class LocalFileStorage : ILocalFileStorage
         Directory.CreateDirectory(_root);
     }
 
-    public async Task<string> SaveAsync(Stream stream, CancellationToken ct)
+    public Task<string> SaveAsync(Stream stream, CancellationToken ct)
+        => SaveAsync((file, token) => stream.CopyToAsync(file, token), ct);
+
+    public async Task<string> SaveAsync(Func<Stream, CancellationToken, Task> write, CancellationToken ct)
     {
-        var key = Guid.NewGuid().ToString("N");
-        await using var file = new FileStream(PathFor(key), FileMode.CreateNew, FileAccess.Write, FileShare.None,
-            BufferSize, useAsync: true);
-        await stream.CopyToAsync(file, ct);
+        var key = Guid.NewGuid().ToString("N") + ".rlwe";
+        try
+        {
+            await using var file = new FileStream(PathFor(key), FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                BufferSize, useAsync: true);
+            await write(file, ct);
+        }
+        catch
+        {
+            File.Delete(PathFor(key));
+            throw;
+        }
         return key;
     }
 
