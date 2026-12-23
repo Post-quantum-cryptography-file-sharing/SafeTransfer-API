@@ -9,4 +9,5 @@ public class UploadRequest
     [Required] public DateTime? ExpiresAt { get; set; }
     public List<string> RecipientIds { get; set; } = [];
     public List<string> RecipientEmails { get; set; } = [];
+    public bool? Optimized { get; set; }
 }

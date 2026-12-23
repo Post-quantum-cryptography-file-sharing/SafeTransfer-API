@@ -9,7 +9,6 @@ public class BrevoEmailService : IEmailService
     private readonly string _senderEmail;
     private readonly string _senderName;
 
-    // HttpClient comes from AddHttpClient in Program.cs, already pointed at Brevo with the key set
     public BrevoEmailService(HttpClient http, IConfiguration config)
     {
         _http = http;
@@ -29,7 +28,6 @@ public class BrevoEmailService : IEmailService
 
         if (!response.IsSuccessStatusCode)
         {
-            // Brevo explains what went wrong in the body (bad key, unverified sender, blocked IP)
             var body = await response.Content.ReadAsStringAsync(ct);
             throw new HttpRequestException($"Brevo returned {(int)response.StatusCode}: {body}");
         }
