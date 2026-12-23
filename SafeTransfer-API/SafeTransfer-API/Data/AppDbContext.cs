@@ -11,6 +11,7 @@ public class AppDbContext(DbContextOptions options) : IdentityDbContext<AppUser>
     public DbSet<StoredFile> StoredFiles => Set<StoredFile>();
     public DbSet<RecipientUser> RecipientUsers => Set<RecipientUser>();
     public DbSet<FileCopy> FileCopies => Set<FileCopy>();
+    public DbSet<ShareLink> ShareLinks => Set<ShareLink>();
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -37,11 +38,27 @@ public class AppDbContext(DbContextOptions options) : IdentityDbContext<AppUser>
             f.Property(x => x.Sha256Hash).HasMaxLength(32);
         });
 
+        builder.Entity<ShareLink>(l =>
+        {
+            l.HasOne(x => x.Batch).WithMany(b => b.ShareLinks).HasForeignKey(x => x.BatchId).OnDelete(DeleteBehavior.Cascade);
+            l.HasIndex(x => x.ExpiresAt);
+            l.Property(x => x.RingLwePublicKey).HasMaxLength(2 * Key.n * sizeof(ushort));
+            l.Property(x => x.KdfSalt).HasMaxLength(PrivateKeyLock.SaltSize);
+            l.Property(x => x.KeyNonce).HasMaxLength(PrivateKeyLock.NonceSize);
+            l.Property(x => x.KeyTag).HasMaxLength(PrivateKeyLock.TagSize);
+            l.Property(x => x.EncryptedPrivateKey).HasMaxLength(PrivateKeyLock.PrivateKeySize);
+        });
+
         builder.Entity<FileCopy>(c =>
         {
-            c.HasKey(x => new { x.StoredFileId, x.UserId });
+            c.HasKey(x => x.Id);
             c.HasOne(x => x.StoredFile).WithMany(f => f.Copies).HasForeignKey(x => x.StoredFileId).OnDelete(DeleteBehavior.Cascade);
             c.HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.NoAction);
+            c.HasOne(x => x.ShareLink).WithMany(l => l.Copies).HasForeignKey(x => x.ShareLinkId).OnDelete(DeleteBehavior.ClientCascade);
+            c.HasIndex(x => new { x.StoredFileId, x.UserId }).IsUnique().HasFilter("[UserId] IS NOT NULL");
+            c.HasIndex(x => new { x.StoredFileId, x.ShareLinkId }).IsUnique().HasFilter("[ShareLinkId] IS NOT NULL");
+            c.ToTable(t => t.HasCheckConstraint("CK_FileCopies_OneReader",
+                "([UserId] IS NOT NULL AND [ShareLinkId] IS NULL) OR ([UserId] IS NULL AND [ShareLinkId] IS NOT NULL)"));
         });
 
         builder.Entity<RecipientUser>(t =>

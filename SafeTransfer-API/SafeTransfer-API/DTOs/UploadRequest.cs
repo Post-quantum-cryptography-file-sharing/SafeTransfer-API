@@ -10,4 +10,6 @@ public class UploadRequest
     public List<string> RecipientIds { get; set; } = [];
     public List<string> RecipientEmails { get; set; } = [];
     public bool? Optimized { get; set; }
+    public bool CreateLink { get; set; }
+    public string? LinkPassword { get; set; }
 }

@@ -11,4 +11,5 @@ public class UploadBatch
 
     public List<StoredFile> Files { get; set; } = [];
     public List<RecipientUser> RecipientUsers { get; set; } = [];
+    public List<ShareLink> ShareLinks { get; set; } = [];
 }

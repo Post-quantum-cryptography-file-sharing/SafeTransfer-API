@@ -55,6 +55,8 @@ public class ExpiredFileCleanupService : BackgroundService
         var deletedFiles = 0;
         var skipped = new List<Guid>();
 
+        var deletedLinks = await DeleteExpiredLinksAsync(db, storage, now, ct);
+
         while (true)
         {
             var expired = await db.StoredFiles
@@ -95,7 +97,36 @@ public class ExpiredFileCleanupService : BackgroundService
             .Where(b => !b.Files.Any())
             .ExecuteDeleteAsync(ct);
         
-        if(deletedFiles > 0 || deletedBatches > 0 || skipped.Count > 0)
-            _logger.LogInformation("Removed {Files} expired files, {Batches} empty batches and skipped {Skipped}", deletedFiles, deletedBatches, skipped.Count);
+        if(deletedFiles > 0 || deletedBatches > 0 || deletedLinks > 0 || skipped.Count > 0)
+            _logger.LogInformation("Removed {Files} expired files, {Batches} empty batches, {Links} expired links and skipped {Skipped}", deletedFiles, deletedBatches, deletedLinks, skipped.Count);
+    }
+
+    private async Task<int> DeleteExpiredLinksAsync(AppDbContext db, ILocalFileStorage storage, DateTime now, CancellationToken ct)
+    {
+        var expired = await db.ShareLinks
+            .Where(l => l.ExpiresAt <= now)
+            .Select(l => new { l.Id, StorageKeys = l.Copies.Select(c => c.StorageKey).ToList() })
+            .ToListAsync(ct);
+
+        var removed = new List<Guid>();
+        foreach (var link in expired)
+        {
+            try
+            {
+                foreach (var key in link.StorageKeys)
+                    await storage.DeleteAsync(key, ct);
+                removed.Add(link.Id);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Could not delete link copy");
+            }
+        }
+
+        if (removed.Count == 0)
+            return 0;
+
+        await db.FileCopies.Where(c => c.ShareLinkId != null && removed.Contains(c.ShareLinkId.Value)).ExecuteDeleteAsync(ct);
+        return await db.ShareLinks.Where(l => removed.Contains(l.Id)).ExecuteDeleteAsync(ct);
     }
 }
