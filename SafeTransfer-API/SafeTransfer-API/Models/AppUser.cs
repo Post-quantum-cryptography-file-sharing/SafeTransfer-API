@@ -7,5 +7,8 @@ public class AppUser : IdentityUser
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
     public byte[]? RingLwePublicKey { get; set; }
-    public byte[]? RingLwePrivateKey { get; set; }
+    public byte[]? KdfSalt { get; set; }
+    public byte[]? KeyNonce { get; set; }
+    public byte[]? KeyTag { get; set; }
+    public byte[]? EncryptedPrivateKey { get; set; }
 }

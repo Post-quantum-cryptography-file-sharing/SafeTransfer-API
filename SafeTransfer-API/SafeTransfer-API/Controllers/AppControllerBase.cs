@@ -17,6 +17,7 @@ public abstract class AppControllerBase : ControllerBase
             ServiceStatus.Ok => (ActionResult)Ok(serviceResult.Value),
             ServiceStatus.NotFound => NotFound(),
             ServiceStatus.Forbidden => Forbid(),
+            ServiceStatus.KeyLocked => Unauthorized(serviceResult.Error),
             _ => BadRequest(serviceResult.Error)
         };
 

@@ -18,7 +18,10 @@ public class AppDbContext(DbContextOptions options) : IdentityDbContext<AppUser>
         builder.Entity<AppUser>(u =>
         {
             u.Property(x => x.RingLwePublicKey).HasMaxLength(2 * Key.n * sizeof(ushort));
-            u.Property(x => x.RingLwePrivateKey).HasMaxLength(Key.n * sizeof(ushort));
+            u.Property(x => x.KdfSalt).HasMaxLength(PrivateKeyLock.SaltSize);
+            u.Property(x => x.KeyNonce).HasMaxLength(PrivateKeyLock.NonceSize);
+            u.Property(x => x.KeyTag).HasMaxLength(PrivateKeyLock.TagSize);
+            u.Property(x => x.EncryptedPrivateKey).HasMaxLength(PrivateKeyLock.PrivateKeySize);
         });
 
         builder.Entity<UploadBatch>(b =>

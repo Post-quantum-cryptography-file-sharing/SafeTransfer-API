@@ -4,7 +4,6 @@ namespace SafeTransfer_API.Crypto;
 
 public static class RandPoly
 {
-    // a := randpoly(x, degree = n-1, dense, coeffs = rand(0..q-1))
     public static int[] UniformPoly(int n, int q)
     {
         var p = new int[n];
@@ -13,7 +12,6 @@ public static class RandPoly
         return p;
     }
 
-    // s, e, r, e_aux, e_msg := modp(randpoly(x, degree = n-1, dense, coeffs = rand(-3..3)), q)
     public static int[] FromDistribution(int n, int[] distribution)
     {
         var limit = 256 - 256 % distribution.Length;

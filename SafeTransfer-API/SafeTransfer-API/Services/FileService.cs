@@ -21,6 +21,7 @@ public class FileService : IFileService
     private readonly IEmailService _email;
     private readonly IConfiguration _config;
     private readonly ILogger<FileService> _logger;
+    private readonly PrivateKeyCache _keys;
 
     public FileService(
         AppDbContext db,
@@ -28,8 +29,10 @@ public class FileService : IFileService
         IAuthService authService,
         IEmailService email,
         IConfiguration config,
-        ILogger<FileService> logger)
+        ILogger<FileService> logger,
+        PrivateKeyCache keys)
     {
+        _keys = keys;
         _db = db;
         _storage = storage;
         _authService = authService;
@@ -59,6 +62,8 @@ public class FileService : IFileService
 
         var optimized = request.Optimized ?? _config.GetValue("Encryption:Optimized", true);
         var publicKeys = await LoadPublicKeysAsync(recipients.Value!.Append(ownerId));
+        if (publicKeys is null)
+            return ServiceResult<BatchResponse>.Invalid("A recipient has no encryption key yet. They need to log in once first.");
 
         var batch = new UploadBatch
         {
@@ -185,7 +190,10 @@ public class FileService : IFileService
         if (existing.Count + toAdd.Count > MaxRecipients)
             return ServiceResult<BatchResponse>.Invalid($"Too many files (max {MaxFilesPerUpload}).");
 
-        await AddCopiesAsync(batch.Id, userId, toAdd);
+        var copies = await AddCopiesAsync(batch.Id, userId, toAdd);
+        if (copies.Status != ServiceStatus.Ok)
+            return new ServiceResult<BatchResponse>(copies.Status, null, copies.Error);
+
         AddTargets(batch.Id, toAdd);
         await _db.SaveChangesAsync();
         await transaction.CommitAsync();
@@ -210,7 +218,9 @@ public class FileService : IFileService
 
         var existing = batch.RecipientUsers.Select(t => t.UserId).ToHashSet();
         var toAdd = wanted.Where(id => !existing.Contains(id)).ToList();
-        await AddCopiesAsync(batch.Id, userId, toAdd);
+        var copies = await AddCopiesAsync(batch.Id, userId, toAdd);
+        if (copies.Status != ServiceStatus.Ok)
+            return new ServiceResult<BatchResponse>(copies.Status, null, copies.Error);
 
         _db.RecipientUsers.RemoveRange(toRemove);
         var removedKeys = await RemoveCopiesAsync(batch.Id, toRemove.Select(t => t.UserId).ToList());
@@ -258,6 +268,8 @@ public class FileService : IFileService
             return ServiceResult<FileDownload>.NotFound();
 
         var content = await OpenDecryptedAsync(file, copy, userId, ct);
+        if (content is null)
+            return ServiceResult<FileDownload>.KeyLocked();
 
         if (target is { DownloadedAt: null })
         {
@@ -268,13 +280,16 @@ public class FileService : IFileService
         return ServiceResult<FileDownload>.Ok(new FileDownload(content, file.ContentType, file.OriginalFileName));
     }
 
-    private async Task<Stream> OpenDecryptedAsync(StoredFile file, FileCopy copy, string userId, CancellationToken ct)
+    private async Task<Stream?> OpenDecryptedAsync(StoredFile file, FileCopy copy, string userId, CancellationToken ct)
     {
-        var keys = await _db.Users
+        if (!_keys.TryGet(userId, out var privateKey))
+            return null;
+
+        var publicKey = await _db.Users
             .Where(u => u.Id == userId)
-            .Select(u => new { u.RingLwePublicKey, u.RingLwePrivateKey })
+            .Select(u => u.RingLwePublicKey)
             .FirstAsync(ct);
-        var key = FileHelper.ReadPrivateKey(keys.RingLwePublicKey!, keys.RingLwePrivateKey!);
+        var key = FileHelper.ReadPrivateKey(publicKey!, privateKey);
 
         var temp = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), FileMode.CreateNew,
             FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose | FileOptions.Asynchronous);
@@ -298,11 +313,16 @@ public class FileService : IFileService
         }
     }
 
-    private async Task AddCopiesAsync(Guid batchId, string ownerId, IReadOnlyCollection<string> userIds)
+    private async Task<ServiceResult<bool>> AddCopiesAsync(Guid batchId, string ownerId, IReadOnlyCollection<string> userIds)
     {
-        if (userIds.Count == 0) return;
+        if (userIds.Count == 0)
+            return ServiceResult<bool>.Ok(true);
+        if (!_keys.TryGet(ownerId, out _))
+            return ServiceResult<bool>.KeyLocked();
 
         var publicKeys = await LoadPublicKeysAsync(userIds);
+        if (publicKeys is null)
+            return ServiceResult<bool>.Invalid("A recipient has no encryption key yet. They need to log in once first.");
         var files = await _db.StoredFiles
             .Include(f => f.Copies.Where(c => c.UserId == ownerId))
             .Where(f => f.BatchId == batchId)
@@ -313,7 +333,7 @@ public class FileService : IFileService
         {
             foreach (var file in files)
             {
-                await using var plain = await OpenDecryptedAsync(file, file.Copies.Single(c => c.UserId == ownerId), ownerId, CancellationToken.None);
+                await using var plain = (await OpenDecryptedAsync(file, file.Copies.Single(c => c.UserId == ownerId), ownerId, CancellationToken.None))!;
                 foreach (var (userId, publicKey) in publicKeys)
                 {
                     plain.Position = 0;
@@ -337,6 +357,8 @@ public class FileService : IFileService
             await DeleteStoredAsync(saved);
             throw;
         }
+
+        return ServiceResult<bool>.Ok(true);
     }
 
     private async Task<List<string>> RemoveCopiesAsync(Guid batchId, List<string> userIds)
@@ -354,16 +376,16 @@ public class FileService : IFileService
             await _storage.DeleteAsync(key, CancellationToken.None);
     }
 
-    private async Task<Dictionary<string, Key>> LoadPublicKeysAsync(IEnumerable<string> userIds)
+    private async Task<Dictionary<string, Key>?> LoadPublicKeysAsync(IEnumerable<string> userIds)
     {
         var ids = userIds.Distinct().ToList();
-        var users = await _db.Users.Where(u => ids.Contains(u.Id)).ToListAsync();
+        var users = await _db.Users
+            .Where(u => ids.Contains(u.Id))
+            .Select(u => new { u.Id, u.RingLwePublicKey })
+            .ToListAsync();
 
-        var withoutKeys = users.Where(u => u.RingLwePublicKey is null).ToList();
-        foreach (var user in withoutKeys)
-            (user.RingLwePublicKey, user.RingLwePrivateKey) = FileHelper.KeyToBytes(new Key());
-        if (withoutKeys.Count > 0)
-            await _db.SaveChangesAsync();
+        if (users.Count != ids.Count || users.Any(u => u.RingLwePublicKey is null))
+            return null;
 
         return users.ToDictionary(u => u.Id, u => FileHelper.ReadPublicKey(u.RingLwePublicKey!));
     }
@@ -412,8 +434,6 @@ public class FileService : IFileService
         return ServiceResult<List<string>>.Ok(result.ToList());
     }
 
-    // Called only after CommitAsync, so nobody gets a password for a rolled-back account.
-    // A failed email is logged, not thrown: the batch is already saved.
     private async Task SendTemporaryAccountEmailsAsync(string ownerId, List<TemporaryAccount> accounts)
     {
         if (accounts.Count == 0) return;
