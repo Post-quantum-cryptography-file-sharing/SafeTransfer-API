@@ -18,6 +18,13 @@ public class BatchController : AppControllerBase
     public async Task<ActionResult<BatchResponse>> Get(Guid id)
         => ToActionResult(await _fileService.GetBatchAsync(id, CurrentUserId));
 
+    [HttpDelete("{id:guid}")]
+    public async Task<IActionResult> Delete(Guid id)
+    {
+        var result = await _fileService.DeleteBatchAsync(id, CurrentUserId);
+        return result.Status == ServiceStatus.Ok ? NoContent() : ToActionResult(result).Result!;
+    }
+
     [HttpPost("{id:guid}/recipients")]
     public async Task<ActionResult<BatchResponse>> AddRecipients(Guid id, RecipientRequest request)
         => ToActionResult(await _fileService.AddRecipientsAsync(id, CurrentUserId, request));

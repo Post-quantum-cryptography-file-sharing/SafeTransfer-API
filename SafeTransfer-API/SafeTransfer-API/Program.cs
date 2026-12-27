@@ -52,6 +52,8 @@ builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IUserService, UserService>();
 builder.Services.AddSingleton<ILocalFileStorage, LocalFileStorage>();
 builder.Services.AddScoped<IFileService, FileService>();
+builder.Services.AddSingleton<IEncryptionQueue, EncryptionQueue>();
+builder.Services.AddHostedService<EncryptionWorker>();
 builder.Services.AddHostedService<ExpiredFileCleanupService>();
 
 builder.Services.AddHttpClient<IEmailService, BrevoEmailService>(client =>

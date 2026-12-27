@@ -6,4 +6,4 @@ public record CreatedLinkResponse(Guid Id, string Secret, DateTime ExpiresAt, bo
 
 public record LinkInfoResponse(bool RequiresPassword);
 
-public record LinkBatchResponse(string Title, string OwnerName, DateTime ExpiresAt, List<FileResponse> Files);
+public record LinkBatchResponse(string Title, string OwnerName, DateTime ExpiresAt, List<FileResponse> Files, string Status);

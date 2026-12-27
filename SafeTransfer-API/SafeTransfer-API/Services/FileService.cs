@@ -27,6 +27,7 @@ public class FileService : IFileService
     private readonly ILogger<FileService> _logger;
     private readonly PrivateKeyCache _keys;
     private readonly IPasswordHasher<ShareLink> _linkPasswords;
+    private readonly IEncryptionQueue _queue;
 
     public FileService(
         AppDbContext db,
@@ -36,8 +37,10 @@ public class FileService : IFileService
         IConfiguration config,
         ILogger<FileService> logger,
         PrivateKeyCache keys,
-        IPasswordHasher<ShareLink> linkPasswords)
+        IPasswordHasher<ShareLink> linkPasswords,
+        IEncryptionQueue queue)
     {
+        _queue = queue;
         _keys = keys;
         _linkPasswords = linkPasswords;
         _db = db;
@@ -74,63 +77,40 @@ public class FileService : IFileService
 
         var batch = new UploadBatch
         {
+            Id = Guid.NewGuid(),
             OwnerId = ownerId,
             Title = request.Title,
             CreatedAt = now,
-            ExpiresAt = expiresAt
+            ExpiresAt = expiresAt,
+            Status = BatchStatus.Encrypting
         };
-
-        var readers = publicKeys
-            .Select(p => (PublicKey: p.Value, AssignReader: (Action<FileCopy>)(c => c.UserId = p.Key)))
-            .ToList();
 
         ShareLink? link = null;
         string? secret = null;
         if (request.CreateLink)
         {
-            (link, secret, var linkKey) = await NewShareLinkAsync(now, expiresAt, request.LinkPassword, publicKeys[ownerId]);
+            (link, secret, _) = await NewShareLinkAsync(now, expiresAt, request.LinkPassword, publicKeys[ownerId]);
             batch.ShareLinks.Add(link);
-            readers.Add((linkKey, c => c.ShareLink = link));
         }
 
-        var savedKeys = new List<string>();
         try
         {
             foreach (var file in request.Files)
             {
-                byte[] hash;
-                await using (var stream = file.OpenReadStream())
-                    hash = await SHA256.HashDataAsync(stream, ct);
-
                 var stored = new StoredFile
                 {
+                    Id = Guid.NewGuid(),
                     OwnerId = ownerId,
                     OriginalFileName = CleanFileName(file.FileName),
                     ContentType = file.ContentType,
                     SizeBytes = file.Length,
                     Optimized = optimized,
-                    Sha256Hash = hash,
                     UploadedAt = now,
                     ExpiresAt = expiresAt
                 };
 
-                foreach (var (publicKey, assignReader) in readers)
-                {
-                    var key = await _storage.SaveAsync(async (output, token) =>
-                    {
-                        await using var input = file.OpenReadStream();
-                        await FileHelper.EncryptAsync(publicKey, input, (int)file.Length, output, optimized, token);
-                    }, ct);
-                    savedKeys.Add(key);
-
-                    var copy = new FileCopy
-                    {
-                        StorageKey = key,
-                        EncryptedSizeBytes = FileHelper.EncryptedSize(file.Length, optimized)
-                    };
-                    assignReader(copy);
-                    stored.Copies.Add(copy);
-                }
+                await using (var input = file.OpenReadStream())
+                    stored.Sha256Hash = await _storage.StageAsync(batch.Id, stored.Id, input, ct);
 
                 batch.Files.Add(stored);
             }
@@ -144,16 +124,92 @@ public class FileService : IFileService
         }
         catch
         {
-            foreach (var key in savedKeys)
-                await _storage.DeleteAsync(key, CancellationToken.None);
+            _storage.DeleteStaged(batch.Id);
             throw;
         }
+
+        _queue.Enqueue(batch.Id);
 
         await SendTemporaryAccountEmailsAsync(ownerId, createdAccounts);
         var response = await GetBatchAsync(batch.Id, ownerId);
         if (link is null || response.Value is null)
             return response;
         return ServiceResult<BatchResponse>.Ok(response.Value with { Link = ToCreatedLink(link, secret!) });
+    }
+
+    public async Task EncryptBatchAsync(Guid batchId, CancellationToken ct)
+    {
+        var batch = await _db.UploadBatches
+            .Include(b => b.Files)
+            .Include(b => b.RecipientUsers)
+            .Include(b => b.ShareLinks)
+            .AsSplitQuery()
+            .FirstOrDefaultAsync(b => b.Id == batchId, ct);
+
+        if (batch is null)
+        {
+            _storage.DeleteStaged(batchId);
+            return;
+        }
+        if (batch.Status != BatchStatus.Encrypting)
+            return;
+
+        var saved = new List<string>();
+        try
+        {
+            var userKeys = await LoadPublicKeysAsync(batch.RecipientUsers.Select(r => r.UserId).Append(batch.OwnerId))
+                           ?? throw new InvalidOperationException("A reader of the batch has no public key.");
+
+            var readers = userKeys
+                .Select(p => (PublicKey: p.Value, AssignReader: (Action<FileCopy>)(c => c.UserId = p.Key)))
+                .Concat(batch.ShareLinks.Select(l => (
+                    PublicKey: FileHelper.ReadPublicKey(l.RingLwePublicKey!),
+                    AssignReader: (Action<FileCopy>)(c => c.ShareLinkId = l.Id))))
+                .ToList();
+
+            foreach (var file in batch.Files)
+            {
+                foreach (var (publicKey, assignReader) in readers)
+                {
+                    var key = await _storage.SaveAsync(async (output, token) =>
+                    {
+                        await using var input = _storage.OpenStaged(batch.Id, file.Id);
+                        await FileHelper.EncryptAsync(publicKey, input, (int)file.SizeBytes, output, file.Optimized, token);
+                    }, ct);
+                    saved.Add(key);
+
+                    var copy = new FileCopy
+                    {
+                        StoredFileId = file.Id,
+                        StorageKey = key,
+                        EncryptedSizeBytes = FileHelper.EncryptedSize(file.SizeBytes, file.Optimized)
+                    };
+                    assignReader(copy);
+                    _db.FileCopies.Add(copy);
+                }
+            }
+
+            batch.Status = BatchStatus.Ready;
+            batch.EncryptedAt = DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Encrypting batch {BatchId} failed", batchId);
+            await DeleteStoredAsync(saved);
+            foreach (var entry in _db.ChangeTracker.Entries<FileCopy>().Where(e => e.State == EntityState.Added).ToList())
+                entry.State = EntityState.Detached;
+            batch.Status = BatchStatus.Failed;
+            await _db.SaveChangesAsync(CancellationToken.None);
+            _storage.DeleteStaged(batch.Id);
+            return;
+        }
+
+        _storage.DeleteStaged(batch.Id);
     }
 
     public async Task<List<BatchResponse>> GetMyBatchesAsync(string userId)
@@ -179,7 +235,8 @@ public class FileService : IFileService
             .OrderByDescending(b => b.CreatedAt)
             .Select(b => new SharedBatchResponse(
                 b.Id, b.Title, b.Owner.DisplayName, b.Owner.Email!, b.ExpiresAt,
-                b.Files.Select(f => new FileResponse(f.Id, f.OriginalFileName, f.ContentType, f.SizeBytes)).ToList()))
+                b.Files.Select(f => new FileResponse(f.Id, f.OriginalFileName, f.ContentType, f.SizeBytes)).ToList(),
+                b.Status.ToString()))
             .ToListAsync();
     }
 
@@ -198,10 +255,50 @@ public class FileService : IFileService
         return ServiceResult<BatchResponse>.Ok(ToResponse(batch));
     }
 
+    public async Task<ServiceResult<bool>> DeleteBatchAsync(Guid batchId, string userId)
+    {
+        var batch = await _db.UploadBatches
+            .Include(b => b.Files).ThenInclude(f => f.Copies)
+            .Include(b => b.RecipientUsers)
+            .Include(b => b.ShareLinks)
+            .AsSplitQuery()
+            .FirstOrDefaultAsync(b => b.Id == batchId);
+
+        if (batch is null) return ServiceResult<bool>.NotFound();
+        if (batch.OwnerId != userId) return ServiceResult<bool>.Forbidden();
+        if (batch.Status == BatchStatus.Encrypting) return ServiceResult<bool>.StillEncrypting();
+
+        var storageKeys = batch.Files.SelectMany(f => f.Copies).Select(c => c.StorageKey).ToList();
+
+        _db.FileCopies.RemoveRange(batch.Files.SelectMany(f => f.Copies));
+        _db.StoredFiles.RemoveRange(batch.Files);
+        _db.RemoveRange(batch.RecipientUsers);
+        _db.ShareLinks.RemoveRange(batch.ShareLinks);
+        _db.UploadBatches.Remove(batch);
+        await _db.SaveChangesAsync();
+
+        foreach (var key in storageKeys)
+        {
+            try
+            {
+                await _storage.DeleteAsync(key, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not delete stored file {StorageKey} of batch {BatchId}", key, batchId);
+            }
+        }
+        _storage.DeleteStaged(batchId);
+
+        return ServiceResult<bool>.Ok(true);
+    }
+
     public async Task<ServiceResult<BatchResponse>> AddRecipientsAsync(Guid batchId, string userId,
         RecipientRequest request)
     {
-        var (batch, _) = await LoadOwnedBatchAsync(batchId, userId);
+        var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
+        if (batch is null) return new ServiceResult<BatchResponse>(status);
+        if (batch.Status != BatchStatus.Ready) return ServiceResult<BatchResponse>.StillEncrypting();
 
         await using var transaction = await _db.Database.BeginTransactionAsync();
 
@@ -228,7 +325,9 @@ public class FileService : IFileService
 
     public async Task<ServiceResult<BatchResponse>> ReplaceRecipientsAsync(Guid batchId, string userId, RecipientRequest request)
     {
-        var (batch, _) = await LoadOwnedBatchAsync(batchId, userId);
+        var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
+        if (batch is null) return new ServiceResult<BatchResponse>(status);
+        if (batch.Status != BatchStatus.Ready) return ServiceResult<BatchResponse>.StillEncrypting();
 
         await using var transaction = await _db.Database.BeginTransactionAsync();
 
@@ -262,6 +361,7 @@ public class FileService : IFileService
     {
         var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
         if (batch is null) return new ServiceResult<BatchResponse>(status);
+        if (batch.Status == BatchStatus.Encrypting) return ServiceResult<BatchResponse>.StillEncrypting();
 
         var target = batch.RecipientUsers.FirstOrDefault(t => t.Id == targetId);
         if (target is null) return ServiceResult<BatchResponse>.NotFound();
@@ -286,6 +386,8 @@ public class FileService : IFileService
         var target = file.Batch.RecipientUsers.FirstOrDefault(t => t.UserId == userId);
         if (file.OwnerId != userId && target is null)
             return ServiceResult<FileDownload>.Forbidden();
+        if (file.Batch.Status != BatchStatus.Ready)
+            return ServiceResult<FileDownload>.StillEncrypting();
 
         var copy = file.Copies.FirstOrDefault(c => c.UserId == userId);
         if (copy is null)
@@ -310,6 +412,7 @@ public class FileService : IFileService
     {
         var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
         if (batch is null) return new ServiceResult<CreatedLinkResponse>(status);
+        if (batch.Status != BatchStatus.Ready) return ServiceResult<CreatedLinkResponse>.StillEncrypting();
 
         var now = DateTime.UtcNow;
         var expiresAt = request.ExpiresAt?.ToUniversalTime() ?? batch.ExpiresAt;
@@ -409,6 +512,7 @@ public class FileService : IFileService
     {
         var (batch, status) = await LoadOwnedBatchAsync(batchId, userId);
         if (batch is null) return new ServiceResult<List<LinkResponse>>(status);
+        if (batch.Status == BatchStatus.Encrypting) return ServiceResult<List<LinkResponse>>.StillEncrypting();
 
         var link = await _db.ShareLinks
             .Include(l => l.Copies)
@@ -447,7 +551,8 @@ public class FileService : IFileService
             .Where(b => b.Id == link.BatchId)
             .Select(b => new LinkBatchResponse(b.Title, b.Owner.DisplayName,
                 b.ExpiresAt < link.ExpiresAt ? b.ExpiresAt : link.ExpiresAt,
-                b.Files.Select(f => new FileResponse(f.Id, f.OriginalFileName, f.ContentType, f.SizeBytes)).ToList()))
+                b.Files.Select(f => new FileResponse(f.Id, f.OriginalFileName, f.ContentType, f.SizeBytes)).ToList(),
+                b.Status.ToString()))
             .FirstAsync(ct);
 
         return ServiceResult<LinkBatchResponse>.Ok(batch);
@@ -458,6 +563,7 @@ public class FileService : IFileService
     {
         var (link, key, status) = await UnlockLinkAsync(linkId, request, ct);
         if (link is null) return new ServiceResult<FileDownload>(status, default, StatusError(status));
+        if (link.Batch.Status != BatchStatus.Ready) return ServiceResult<FileDownload>.StillEncrypting();
 
         var copy = await _db.FileCopies
             .Include(c => c.StoredFile)
@@ -738,5 +844,6 @@ public class FileService : IFileService
         b.RecipientUsers
             .OrderBy(t => t.AddedAt)
             .Select(t => new RecipientResponse(t.Id, t.UserId, t.User.Email!, t.User.DisplayName, t.DownloadedAt))
-            .ToList());
+            .ToList(),
+        b.Status.ToString());
 }
