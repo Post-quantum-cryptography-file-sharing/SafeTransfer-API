@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using SafeTransfer_API.Data;
+using SafeTransfer_API.Models;
 
 namespace SafeTransfer_API.Services;
 
@@ -56,6 +57,8 @@ public class ExpiredFileCleanupService : BackgroundService
         var skipped = new List<Guid>();
 
         var deletedLinks = await DeleteExpiredLinksAsync(db, storage, now, ct);
+        var deletedFailed = await DeleteFailedBatchesAsync(db, storage, now, ct);
+        DeleteOrphanStaging(db, storage, now);
 
         while (true)
         {
@@ -97,8 +100,8 @@ public class ExpiredFileCleanupService : BackgroundService
             .Where(b => !b.Files.Any())
             .ExecuteDeleteAsync(ct);
         
-        if(deletedFiles > 0 || deletedBatches > 0 || deletedLinks > 0 || skipped.Count > 0)
-            _logger.LogInformation("Removed {Files} expired files, {Batches} empty batches, {Links} expired links and skipped {Skipped}", deletedFiles, deletedBatches, deletedLinks, skipped.Count);
+        if(deletedFiles > 0 || deletedBatches > 0 || deletedLinks > 0 || deletedFailed > 0 || skipped.Count > 0)
+            _logger.LogInformation("Removed {Files} expired files, {Batches} empty batches, {Links} expired links, {Failed} failed batches and skipped {Skipped}", deletedFiles, deletedBatches, deletedLinks, deletedFailed, skipped.Count);
     }
 
     private async Task<int> DeleteExpiredLinksAsync(AppDbContext db, ILocalFileStorage storage, DateTime now, CancellationToken ct)
@@ -128,5 +131,52 @@ public class ExpiredFileCleanupService : BackgroundService
 
         await db.FileCopies.Where(c => c.ShareLinkId != null && removed.Contains(c.ShareLinkId.Value)).ExecuteDeleteAsync(ct);
         return await db.ShareLinks.Where(l => removed.Contains(l.Id)).ExecuteDeleteAsync(ct);
+    }
+
+    private async Task<int> DeleteFailedBatchesAsync(AppDbContext db, ILocalFileStorage storage, DateTime now, CancellationToken ct)
+    {
+        var cutoff = now.AddDays(-1);
+        var failed = await db.UploadBatches
+            .Where(b => b.Status == BatchStatus.Failed && b.CreatedAt <= cutoff)
+            .Select(b => b.Id)
+            .ToListAsync(ct);
+        if (failed.Count == 0)
+            return 0;
+
+        var keys = await db.FileCopies
+            .Where(c => failed.Contains(c.StoredFile.BatchId))
+            .Select(c => c.StorageKey)
+            .ToListAsync(ct);
+        foreach (var key in keys)
+            await storage.DeleteAsync(key, ct);
+
+        await db.FileCopies.Where(c => failed.Contains(c.StoredFile.BatchId)).ExecuteDeleteAsync(ct);
+        foreach (var id in failed)
+            storage.DeleteStaged(id);
+        return await db.UploadBatches.Where(b => failed.Contains(b.Id)).ExecuteDeleteAsync(ct);
+    }
+
+    private void DeleteOrphanStaging(AppDbContext db, ILocalFileStorage storage, DateTime now)
+    {
+        var staged = storage.StagedBatchIds(now.AddHours(-1));
+        if (staged.Count == 0)
+            return;
+
+        var stillEncrypting = db.UploadBatches
+            .Where(b => staged.Contains(b.Id) && b.Status == BatchStatus.Encrypting)
+            .Select(b => b.Id)
+            .ToHashSet();
+
+        foreach (var id in staged.Where(id => !stillEncrypting.Contains(id)))
+        {
+            try
+            {
+                storage.DeleteStaged(id);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not delete staging folder of batch {BatchId}", id);
+            }
+        }
     }
 }

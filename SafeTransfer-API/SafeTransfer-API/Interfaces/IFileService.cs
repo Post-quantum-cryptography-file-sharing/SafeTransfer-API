@@ -5,6 +5,8 @@ namespace SafeTransfer_API.Services;
 public interface IFileService
 {
     Task<ServiceResult<BatchResponse>> UploadAsync(string ownerId, UploadRequest request, CancellationToken ct);
+    Task EncryptBatchAsync(Guid batchId, CancellationToken ct);
+    Task<ServiceResult<bool>> DeleteBatchAsync(Guid batchId, string userId);
     Task<List<BatchResponse>> GetMyBatchesAsync(string userId);
     Task<List<SharedBatchResponse>> GetSharedWithMeAsync(string userId);
     Task<ServiceResult<BatchResponse>> GetBatchAsync(Guid batchId, string userId);

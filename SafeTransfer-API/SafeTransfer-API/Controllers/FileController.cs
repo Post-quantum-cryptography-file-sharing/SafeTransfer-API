@@ -19,7 +19,12 @@ public class FileController : AppControllerBase
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(MaxUploadBytes)]
     public async Task<ActionResult<BatchResponse>> Upload([FromForm] UploadRequest request, CancellationToken ct)
-        => ToActionResult(await _fileService.UploadAsync(CurrentUserId, request, ct));
+    {
+        var result = await _fileService.UploadAsync(CurrentUserId, request, ct);
+        if (result.Status == ServiceStatus.Ok)
+            return Accepted(result.Value);
+        return ToActionResult(result);
+    }
 
     [HttpGet]
     public async Task<List<BatchResponse>> MyBatches()
@@ -39,6 +44,7 @@ public class FileController : AppControllerBase
                 result.Value.FileName),
             ServiceStatus.Forbidden => Forbid(),
             ServiceStatus.KeyLocked => Unauthorized(result.Error),
+            ServiceStatus.Conflict => Conflict(result.Error),
             _ => NotFound()
         };
     }
