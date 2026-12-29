@@ -4,6 +4,9 @@ public class Key
 {
     public const int n = 1024;
     public const int q = 12289;
+    public const int psi = 7;
+
+    public static readonly Ntt Ntt = new(n, q, psi);
 
     public const int BytesPerBlock = n / 8;
 
@@ -17,9 +20,9 @@ public class Key
     public Key()
     {
         a = RandPoly.UniformPoly(n, q);
-        s = RandPoly.FromDistribution(n, GaussianDistribution);
-        e = RandPoly.FromDistribution(n, GaussianDistribution);
-        t = PolyMath.Add(PolyMath.Multiply(a, s, q), e, q);
+        s = Ntt.Forward(RandPoly.FromDistribution(n, GaussianDistribution));
+        e = Ntt.Forward(RandPoly.FromDistribution(n, GaussianDistribution));
+        t = PolyMath.Add(Ntt.PointwiseMultiply(a, s, q), e, q);
     }
 
     public Key(int[] t, int[] a, int[]? s = null)

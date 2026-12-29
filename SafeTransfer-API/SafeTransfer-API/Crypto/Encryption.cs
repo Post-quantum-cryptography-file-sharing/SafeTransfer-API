@@ -52,12 +52,13 @@ public class Encryption
     {
         var (t, a) = key.GetPublicKey();
 
-        var r = RandPoly.FromDistribution(Key.n, Key.GaussianDistribution);
-        var e_aux = RandPoly.FromDistribution(Key.n, Key.GaussianDistribution);
+        var r = Key.Ntt.Forward(RandPoly.FromDistribution(Key.n, Key.GaussianDistribution));
+        var e_aux = Key.Ntt.Forward(RandPoly.FromDistribution(Key.n, Key.GaussianDistribution));
         var e_msg = RandPoly.FromDistribution(Key.n, Key.GaussianDistribution);
 
-        var c_aux = PolyMath.Add(PolyMath.Multiply(a, r, Key.q), e_aux, Key.q);
-        var c_msg = PolyMath.Add(PolyMath.Add(PolyMath.Multiply(t, r, Key.q), e_msg, Key.q), mbx, Key.q);
+        var c_aux = PolyMath.Add(Ntt.PointwiseMultiply(a, r, Key.q), e_aux, Key.q);
+        var c_msg = PolyMath.Add(Ntt.PointwiseMultiply(t, r, Key.q),
+            Key.Ntt.Forward(PolyMath.Add(e_msg, mbx, Key.q)), Key.q);
 
         return (c_aux, c_msg);
     }

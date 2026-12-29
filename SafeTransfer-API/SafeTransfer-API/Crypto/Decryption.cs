@@ -52,7 +52,8 @@ public class Decryption
     }
 
     private int[] DecryptMessage((int[] c_aux, int[] c_msg) block)
-        => PolyMath.Subtract(block.c_msg, PolyMath.Multiply(block.c_aux, Key.GetPrivateKey(), Key.q), Key.q);
+        => Key.Ntt.Inverse(PolyMath.Subtract(block.c_msg,
+            Ntt.PointwiseMultiply(block.c_aux, Key.GetPrivateKey(), Key.q), Key.q));
 
     private int dec(int c)
     {
