@@ -38,4 +38,22 @@ public static class PolyMath
     {
         return (int)((x % q + q) % q);
     }
+
+    public static int Pow(long b, long e, int q)
+    {
+        long r = 1;
+        b = Mod(b, q);
+        while (e > 0)
+        {
+            if ((e & 1) == 1) r = r * b % q;
+            b = b * b % q;
+            e >>= 1;
+        }
+        return (int)r;
+    }
+
+    public static int Inverse(long x, int q)
+    {
+        return Pow(x, q - 2, q);
+    }
 }
